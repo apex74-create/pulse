@@ -346,7 +346,7 @@ footer a{color:#9a9aa2}
  camera to select it and only then does its socket open: a full-screen pull at the fastest rate the
  source will answer, for as long as you watch. Close it and the socket closes with it.
  While the page stays open, every frame pulled for a camera also stacks into that camera's
- bucket — a closed loop holding the last 10 minutes of frames. Open a camera's socket and
+ bucket — a closed loop holding the last 10 minutes of frames. On this door the bucket is held (see a camera's readout for why). Open a camera's socket and
  you can scrub back through its bucket, or play the loop forward as a stream. Only real
  pulled frames are ever in a bucket; nothing is blended or made up between them.
  A tile that cannot load says so on its face.
@@ -388,6 +388,8 @@ function bust(base){return base+(base.indexOf('?')<0?'?':'&')+'t='+Date.now();}
    actually pulled: the on-screen tiles and the one open socket. */
 var BUCKET_MAX=300, BUCKET_SPAN=600000;
 var buckets=new Map();
+var bucketFetchFails=0, bucketHeld=false;
+var BUCKET_HELD_TEXT="BUCKET HELD — this door can't read the frame bytes (the city's host won't hand them to a page). The bucket stacks when Pulse runs from the house station.";
 function showURL(img,url,owned){
   if(img._own){URL.revokeObjectURL(img._own);img._own=null;}
   if(owned)img._own=url;
@@ -409,10 +411,16 @@ function pull(img,base,forSocket){
     return r.blob();
   }).then(function(blob){
     if(blob.type&&blob.type.indexOf('image')!==0)throw new Error('not an image');
+    bucketFetchFails=0;
     stackFrame(base,blob,Date.now());
     if(!forSocket||sockMode==='live')showURL(img,URL.createObjectURL(blob),true);
     return true;
   }).catch(function(){
+    /* Three refused byte-reads in a row this session: this door cannot take
+       the frame bytes at all, so no bucket can ever stack here. Say so on
+       the face instead of leaving "bucket building…" up forever. */
+    bucketFetchFails++;
+    if(bucketFetchFails>=3&&!bucketHeld){bucketHeld=true;if(socketOpen)bucketUI();}
     /* The bytes could not be taken (e.g. the host will not answer a fetch):
        fall back to a plain image load so the picture still shows. Nothing
        is stacked from a frame whose bytes were never held. */
@@ -478,6 +486,11 @@ function spanWords(ms){
 function curBucket(){return buckets.get(curBase)||[];}
 function showBucketFrame(f){showURL(liveImg,f.u,false);scrubObj=f;}
 function bucketUI(){
+  if(bucketHeld){
+    lslider.disabled=true;lplay.disabled=true;llivebtn.disabled=true;
+    lread.textContent=BUCKET_HELD_TEXT;
+    return;
+  }
   var b=curBucket();
   if(b.length<2){
     lslider.disabled=true;lplay.disabled=true;llivebtn.disabled=true;
