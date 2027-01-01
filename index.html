@@ -43,7 +43,7 @@ footer a{color:#9a9aa2}
 </style></head><body>
 <header>
  <h1>PULSE · NYC CAM WALL <span class="red">● LIVE</span></h1>
- <span class="meta"><b>286</b> NYC DOT street cameras · stills refresh 10s · New Year's Eve, Dec 31 2026</span>
+ <span class="meta"><b>286</b> NYC DOT street cameras · one scanner sweeps the wall — <b>tap a camera to open its socket</b> · New Year's Eve, Dec 31 2026</span>
  <span id="clock">--:--:--</span>
 </header>
 
@@ -340,32 +340,93 @@ footer a{color:#9a9aa2}
 <footer>
  Sources — every feed published for the public by its operator: NYC DOT Traffic Management Center
  (webcams.nyctmc.org), the city's own public camera catalog. Every still on this wall loads directly
- from the city's host into this page — nothing here routes through a third-party site. Stills update
- ~every 2s at the source; this wall refreshes on-screen cameras every 10s and pauses off-screen ones.
- A tile that cannot load says so on its face — tap it to retry or open the full still.
+ from the city's host into this page — nothing here routes through a third-party site. The city publishes
+ stills, not video: each camera's picture updates ~every 2s at the source. One scanner sweeps the wall,
+ pulling each on-screen camera's frame in turn as fast as the frames land — no socket is open. Tap a
+ camera to select it and only then does its socket open: a full-screen pull at the fastest rate the
+ source will answer, for as long as you watch. Close it and the socket closes with it.
+ A tile that cannot load says so on its face.
  PULSE · Apex Air Solutions · Built Dec 31, 2026.
 </footer>
 
+<style>
+#live{position:fixed;inset:0;z-index:60;background:#070708;display:flex;flex-direction:column}
+#live[hidden]{display:none}
+#live .lbar{display:flex;justify-content:space-between;align-items:center;gap:10px;
+ padding:10px 12px;border-bottom:1px solid #26262b}
+#live .lbar b{font-size:16px}
+#lclose{background:#1b1b1f;color:#e8e8ea;border:1px solid #3a3a41;border-radius:8px;
+ padding:10px 16px;font-size:15px;cursor:pointer}
+#live .lframe{flex:1;display:flex;align-items:center;justify-content:center;min-height:0;position:relative}
+#limg{max-width:100%;max-height:100%;width:100%;height:100%;object-fit:contain}
+#live .ldown{position:absolute;inset:auto;padding:10px 14px;background:rgba(10,10,12,.85);
+ border:1px solid #3a3a41;border-radius:8px}
+#live .lnote{padding:8px 12px;color:#9a9aa2;font-size:13px;border-top:1px solid #26262b}
+</style>
 <script>
 function tick(){try{document.getElementById('clock').textContent=
  new Date().toLocaleTimeString('en-US',{timeZone:'America/New_York',hour12:false})+' ET';}catch(e){}}
 tick();setInterval(tick,1000);
-var timers=new Map();
-function start(img){
-  var base=img.getAttribute('data-src');
-  function load(){img.src=base+(base.indexOf('?')<0?'?':'&')+'t='+Date.now();}
-  load();
-  img.onerror=function(){var d=img.parentNode.querySelector('.down');if(d)d.hidden=false;stop(img);};
-  img.onload=function(){var d=img.parentNode.querySelector('.down');if(d)d.hidden=true;};
-  timers.set(img,setInterval(load,10000));
+function bust(base){return base+(base.indexOf('?')<0?'?':'&')+'t='+Date.now();}
+function pull(img,base){
+  return new Promise(function(res){
+    var p=new Image();
+    p.onload=function(){img.src=p.src;var d=img.parentNode.querySelector('.down,.ldown');if(d)d.hidden=true;res(true);};
+    p.onerror=function(){var d=img.parentNode.querySelector('.down,.ldown');if(d)d.hidden=false;res(false);};
+    p.src=bust(base);
+  });
 }
-function stop(img){if(timers.has(img)){clearInterval(timers.get(img));timers.delete(img);}}
+/* THE SCANNER — one sweep loop for the whole wall. No per-tile timers, no open
+   sockets: it walks the on-screen cameras in turn and pulls each frame as fast
+   as the last one landed. The sweep is the clock. */
+var visible=new Set();
 var io=new IntersectionObserver(function(es){
   es.forEach(function(e){
-    if(e.isIntersecting){if(!timers.has(e.target))start(e.target);}
-    else{stop(e.target);}
+    if(e.isIntersecting)visible.add(e.target);else visible.delete(e.target);
   });
 },{rootMargin:'400px'});
 document.querySelectorAll('img[data-src]').forEach(function(img){io.observe(img);});
+function sleep(ms){return new Promise(function(r){setTimeout(r,ms);});}
+(async function scan(){
+  for(;;){
+    if(!visible.size||socketOpen){await sleep(400);continue;}
+    for(var img of Array.from(visible)){
+      if(socketOpen)break;
+      await pull(img,img.getAttribute('data-src'));
+    }
+    await sleep(120);
+  }
+})();
+/* THE SOCKET — opens only on a selection. One camera, full screen, pulled
+   back-to-back: the next frame is requested the moment the last one lands,
+   so the rate is the source's own, never a guessed timer. */
+var live=document.createElement('div');
+live.id='live';live.hidden=true;
+live.innerHTML='<div class="lbar"><b id="lname"></b><button id="lclose" type="button">CLOSE ✕</button></div>'
+ +'<div class="lframe"><img id="limg" alt=""><div class="ldown" hidden>FEED UNREACHABLE</div></div>'
+ +'<div class="lnote">SOCKET OPEN — this camera is pulled frame-after-frame at the fastest rate '
+ +'the source will answer. The wall\u2019s scanner waits while a socket is open.</div>';
+document.body.appendChild(live);
+var socketOpen=false,liveImg=live.querySelector('#limg');
+async function openSocket(base,name){
+  live.querySelector('#lname').textContent=name;
+  live.hidden=false;document.body.style.overflow='hidden';
+  socketOpen=true;
+  while(socketOpen){
+    var ok=await pull(liveImg,base);
+    if(!ok)await sleep(2000);
+  }
+}
+function closeSocket(){
+  socketOpen=false;live.hidden=true;document.body.style.overflow='';
+}
+live.querySelector('#lclose').onclick=closeSocket;
+document.querySelectorAll('figure.tile a').forEach(function(a){
+  a.addEventListener('click',function(ev){
+    ev.preventDefault();
+    var img=a.querySelector('img[data-src]');
+    if(img)openSocket(img.getAttribute('data-src'),img.getAttribute('alt')||'Camera');
+  });
+});
 </script>
 </body></html>
