@@ -345,6 +345,10 @@ footer a{color:#9a9aa2}
  pulling each on-screen camera's frame in turn as fast as the frames land — no socket is open. Tap a
  camera to select it and only then does its socket open: a full-screen pull at the fastest rate the
  source will answer, for as long as you watch. Close it and the socket closes with it.
+ While the page stays open, every frame pulled for a camera also stacks into that camera's
+ bucket — a closed loop holding the last 10 minutes of frames. Open a camera's socket and
+ you can scrub back through its bucket, or play the loop forward as a stream. Only real
+ pulled frames are ever in a bucket; nothing is blended or made up between them.
  A tile that cannot load says so on its face.
  PULSE · Apex Air Solutions · Built Dec 31, 2026.
 </footer>
@@ -362,18 +366,64 @@ footer a{color:#9a9aa2}
 #live .ldown{position:absolute;inset:auto;padding:10px 14px;background:rgba(10,10,12,.85);
  border:1px solid #3a3a41;border-radius:8px}
 #live .lnote{padding:8px 12px;color:#9a9aa2;font-size:13px;border-top:1px solid #26262b}
+#live .lscrub{padding:8px 12px 2px;border-top:1px solid #26262b}
+#lslider{width:100%;accent-color:#ffd60a;cursor:pointer}
+#lslider:disabled{opacity:.35;cursor:default}
+#live .lrow{display:flex;gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap}
+#lplay,#llivebtn{background:#1b1b1f;color:#e8e8ea;border:1px solid #3a3a41;border-radius:8px;
+ padding:8px 14px;font-size:13px;cursor:pointer}
+#lplay:disabled,#llivebtn:disabled{opacity:.35;cursor:default}
+#lread{font-size:12.5px;color:#c7c7cc;font-variant-numeric:tabular-nums;letter-spacing:.03em}
 </style>
 <script>
 function tick(){try{document.getElementById('clock').textContent=
  new Date().toLocaleTimeString('en-US',{timeZone:'America/New_York',hour12:false})+' ET';}catch(e){}}
 tick();setInterval(tick,1000);
 function bust(base){return base+(base.indexOf('?')<0?'?':'&')+'t='+Date.now();}
-function pull(img,base){
-  return new Promise(function(res){
-    var p=new Image();
-    p.onload=function(){img.src=p.src;var d=img.parentNode.querySelector('.down,.ldown');if(d)d.hidden=true;res(true);};
-    p.onerror=function(){var d=img.parentNode.querySelector('.down,.ldown');if(d)d.hidden=false;res(false);};
-    p.src=bust(base);
+/* THE BUCKET — every frame pulled for a camera, by the scanner or by an open
+   socket, is also stacked into that camera's bucket: a closed 10-minute loop
+   (at most 300 frames, at most 10 minutes of span). As a new frame lands the
+   oldest is released. Only real pulled frames ever enter a bucket — nothing
+   is interpolated, nothing is manufactured. Buckets exist only for cameras
+   actually pulled: the on-screen tiles and the one open socket. */
+var BUCKET_MAX=300, BUCKET_SPAN=600000;
+var buckets=new Map();
+function showURL(img,url,owned){
+  if(img._own){URL.revokeObjectURL(img._own);img._own=null;}
+  if(owned)img._own=url;
+  img.src=url;
+  var d=img.parentNode.querySelector('.down,.ldown');if(d)d.hidden=true;
+}
+function stackFrame(base,blob,t){
+  var b=buckets.get(base);
+  if(!b){b=[];buckets.set(base,b);}
+  b.push({u:URL.createObjectURL(blob),t:t});
+  while(b.length>BUCKET_MAX||(b.length>1&&(b[b.length-1].t-b[0].t)>BUCKET_SPAN)){
+    URL.revokeObjectURL(b[0].u);b.shift();
+  }
+  if(socketOpen&&base===curBase)bucketUI();
+}
+function pull(img,base,forSocket){
+  return fetch(bust(base)).then(function(r){
+    if(!r.ok)throw new Error('http '+r.status);
+    return r.blob();
+  }).then(function(blob){
+    if(blob.type&&blob.type.indexOf('image')!==0)throw new Error('not an image');
+    stackFrame(base,blob,Date.now());
+    if(!forSocket||sockMode==='live')showURL(img,URL.createObjectURL(blob),true);
+    return true;
+  }).catch(function(){
+    /* The bytes could not be taken (e.g. the host will not answer a fetch):
+       fall back to a plain image load so the picture still shows. Nothing
+       is stacked from a frame whose bytes were never held. */
+    return new Promise(function(res){
+      var p=new Image();
+      p.onload=function(){
+        if(!forSocket||sockMode==='live'){img.src=p.src;var d=img.parentNode.querySelector('.down,.ldown');if(d)d.hidden=true;}
+        res(true);};
+      p.onerror=function(){var d=img.parentNode.querySelector('.down,.ldown');if(d)d.hidden=false;res(false);};
+      p.src=bust(base);
+    });
   });
 }
 /* THE SCANNER — one sweep loop for the whole wall. No per-tile timers, no open
@@ -404,21 +454,99 @@ var live=document.createElement('div');
 live.id='live';live.hidden=true;
 live.innerHTML='<div class="lbar"><b id="lname"></b><button id="lclose" type="button">CLOSE ✕</button></div>'
  +'<div class="lframe"><img id="limg" alt=""><div class="ldown" hidden>FEED UNREACHABLE</div></div>'
- +'<div class="lnote">SOCKET OPEN — this camera is pulled frame-after-frame at the fastest rate '
+ +'<div class="lscrub"><input type="range" id="lslider" min="0" max="0" value="0" step="1" disabled>'
+ +'<div class="lrow"><button id="lplay" type="button" disabled>PLAY LOOP</button>'
+ +'<button id="llivebtn" type="button" disabled>LIVE</button>'
+ +'<span id="lread">bucket building…</span></div></div>'
+ +'<div class="lnote" id="lstate">SOCKET OPEN — this camera is pulled frame-after-frame at the fastest rate '
  +'the source will answer. The wall\u2019s scanner waits while a socket is open.</div>';
 document.body.appendChild(live);
 var socketOpen=false,liveImg=live.querySelector('#limg');
+var curBase=null,sockMode='live',scrubObj=null,playTimer=null,playIdx=0;
+var lslider=live.querySelector('#lslider'),lplay=live.querySelector('#lplay'),
+    llivebtn=live.querySelector('#llivebtn'),lread=live.querySelector('#lread'),
+    lstate=live.querySelector('#lstate');
+var SOCKET_NOTE='SOCKET OPEN — this camera is pulled frame-after-frame at the fastest rate '
+ +'the source will answer. The wall\u2019s scanner waits while a socket is open.';
+function fmtT(t){try{return new Date(t).toLocaleTimeString('en-US',{timeZone:'America/New_York',hour12:false});}
+ catch(e){return new Date(t).toLocaleTimeString();}}
+function spanWords(ms){
+  var s=Math.round(ms/1000);
+  if(s<60)return s+' sec loop';
+  return Math.round(s/60)+' min loop';
+}
+function curBucket(){return buckets.get(curBase)||[];}
+function showBucketFrame(f){showURL(liveImg,f.u,false);scrubObj=f;}
+function bucketUI(){
+  var b=curBucket();
+  if(b.length<2){
+    lslider.disabled=true;lplay.disabled=true;llivebtn.disabled=true;
+    lslider.max=0;lslider.value=0;lread.textContent='bucket building…';
+    return;
+  }
+  lslider.disabled=false;lplay.disabled=false;llivebtn.disabled=false;
+  lslider.max=b.length-1;
+  if(sockMode==='live'){lslider.value=b.length-1;}
+  else if(sockMode==='scrub'){
+    var i=b.indexOf(scrubObj);
+    if(i<0){i=0;showBucketFrame(b[0]);}
+    lslider.value=i;
+    lstate.textContent='SCRUBBED BACK — showing '+fmtT(b[i].t)+' — not live; slide to the end for LIVE';
+  } else if(sockMode==='play'){
+    if(playIdx>b.length-1)playIdx=b.length-1;
+    lslider.value=playIdx;
+  }
+  lread.textContent='BUCKET '+fmtT(b[0].t)+'\u2013'+fmtT(b[b.length-1].t)
+    +' \u00b7 '+b.length+' frames \u00b7 '+spanWords(b[b.length-1].t-b[0].t);
+}
+function stopPlay(){if(playTimer){clearInterval(playTimer);playTimer=null;}}
+function goLive(){
+  stopPlay();sockMode='live';
+  var b=curBucket();
+  if(b.length)showBucketFrame(b[b.length-1]);
+  lstate.textContent=SOCKET_NOTE;
+  bucketUI();
+}
+lslider.addEventListener('input',function(){
+  var b=curBucket();if(b.length<2)return;
+  stopPlay();sockMode='scrub';
+  var i=Math.min(+lslider.value,b.length-1);
+  showBucketFrame(b[i]);
+  bucketUI();
+});
+lslider.addEventListener('change',function(){
+  var b=curBucket();if(b.length<2)return;
+  if(+lslider.value>=b.length-1)goLive();
+});
+lplay.onclick=function(){
+  var b=curBucket();if(b.length<2)return;
+  if(sockMode==='play'){stopPlay();sockMode='scrub';bucketUI();return;}
+  stopPlay();sockMode='play';
+  playIdx=Math.min(+lslider.value||0,b.length-1);
+  lstate.textContent='PLAYING THE BUCKET — not live; press LIVE for the live edge';
+  playTimer=setInterval(function(){
+    var bb=curBucket();if(bb.length<2){stopPlay();return;}
+    playIdx++;if(playIdx>bb.length-1)playIdx=0;
+    showBucketFrame(bb[playIdx]);
+    lslider.value=playIdx;
+  },200);
+};
+llivebtn.onclick=goLive;
 async function openSocket(base,name){
+  curBase=base;sockMode='live';scrubObj=null;stopPlay();
   live.querySelector('#lname').textContent=name;
+  lstate.textContent=SOCKET_NOTE;
   live.hidden=false;document.body.style.overflow='hidden';
   socketOpen=true;
+  bucketUI();
   while(socketOpen){
-    var ok=await pull(liveImg,base);
+    var ok=await pull(liveImg,base,true);
     if(!ok)await sleep(2000);
   }
 }
 function closeSocket(){
-  socketOpen=false;live.hidden=true;document.body.style.overflow='';
+  socketOpen=false;stopPlay();sockMode='live';curBase=null;
+  live.hidden=true;document.body.style.overflow='';
 }
 live.querySelector('#lclose').onclick=closeSocket;
 document.querySelectorAll('figure.tile a').forEach(function(a){
